@@ -11,7 +11,7 @@ Reqwest dav
 
 An async webdav client for rust with tokio and reqwest.
 
-Minimum supported Rust version: 1.85.0. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
+Minimum supported Rust version: 1.88.0. Changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 ## Install
 
