@@ -1,4 +1,9 @@
 pub mod list_cmd;
+pub mod multistatus;
+pub mod request;
+
+pub use multistatus::{HrefStatus, MultiStatus};
+pub use request::{LockOptions, LockResult, LockScope, PropertyChange, RequestOptions};
 
 use std::fmt;
 use std::fmt::{Debug, Display, Formatter};
@@ -11,6 +16,8 @@ pub enum Error {
     ReqwestDecode(ReqwestDecodeError),
     Decode(DecodeError),
     MissingAuthContext,
+    /// A 207 Multi-Status body contained at least one non-2xx member.
+    Partial(MultiStatus),
 }
 
 pub enum DecodeError {
@@ -68,6 +75,10 @@ impl Debug for Error {
             Error::MissingAuthContext => {
                 builder.field("kind", &"MissingAuthContext");
             }
+            Error::Partial(err) => {
+                builder.field("kind", &"Partial");
+                builder.field("source", err);
+            }
         }
         builder.finish()
     }
@@ -94,6 +105,10 @@ impl Display for Error {
                     "kind",
                     &"Tried to make a digest request without a valid context.",
                 );
+            }
+            Error::Partial(err) => {
+                builder.field("kind", &"Partial");
+                builder.field("source", err);
             }
         }
         builder.finish()
@@ -210,11 +225,29 @@ impl Dav2xx for Response {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub enum Auth {
     Anonymous,
     Basic(String, String),
     Digest(String, String),
+}
+
+impl Debug for Auth {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Auth::Anonymous => f.write_str("Anonymous"),
+            Auth::Basic(username, _) => f
+                .debug_tuple("Basic")
+                .field(username)
+                .field(&"***")
+                .finish(),
+            Auth::Digest(username, _) => f
+                .debug_tuple("Digest")
+                .field(username)
+                .field(&"***")
+                .finish(),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

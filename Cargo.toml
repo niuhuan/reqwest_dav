@@ -1,7 +1,8 @@
 [package]
 name = "reqwest_dav"
-version = "0.3.3"
+version = "0.4.0"
 edition = "2021"
+rust-version = "1.85.0"
 description = "An async webdav client with tokio and reqwest"
 keywords = ["http", "request", "client", "webdav"]
 readme = "README.md"
@@ -22,13 +23,15 @@ serde-xml-rs = "0.6"
 serde_json = "1.0"
 async-trait = "0.1"
 httpdate = "1.0"
+bytes = "1"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["rt", "macros"] }
 wiremock = "0.6"
 
 [features]
-default = ["reqwest/default"]
+default = ["reqwest/default", "stream"]
 native-tls = ["reqwest/native-tls"]
 rustls-tls = ["reqwest/rustls"]
 rustls-tls-no-provider = ["reqwest/rustls-no-provider"]
+stream = ["reqwest/stream"]

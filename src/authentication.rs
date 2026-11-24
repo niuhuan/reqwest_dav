@@ -1,20 +1,25 @@
-//! Implements the authentication logic for the server.
+//! Apply Basic or Digest credentials to a request.
+//!
+//! Request assembly and Digest retries live in `dispatch`.
 
-use crate::types::Error;
-use crate::{Auth, Client, DecodeError, StatusMismatchedError};
+use crate::{Auth, Client, Error};
 use digest_auth::{AuthContext, HttpMethod};
 use http::Method;
 use reqwest::RequestBuilder;
-use std::ops::Deref;
+use std::borrow::Cow;
 use url::Url;
 
 impl Client {
     /// Apply the current auth method to the request.
+    ///
+    /// Digest authentication is added only when a challenge is already cached.
+    /// A 401 from a digest server is retried by `dispatch`, not by this method.
     pub(crate) async fn apply_authentication(
         &self,
         mut builder: RequestBuilder,
         method: &Method,
         url: &Url,
+        body: Option<&[u8]>,
     ) -> Result<RequestBuilder, Error> {
         match &self.auth {
             Auth::Anonymous => {}
@@ -22,71 +27,28 @@ impl Client {
                 builder = builder.basic_auth(username, Some(password));
             }
             Auth::Digest(username, password) => {
-                self.setup_digest_auth_if_not_initialized(method, url)
-                    .await?;
-                let mut context = AuthContext::new(username, password, url.path());
-                context.method = HttpMethod::from(method.to_string());
                 let mut digest_state_lock = self.digest_auth.lock().await;
-                match digest_state_lock.as_mut() {
-                    // This should be unreachable unless a silent error occurs in the setup_digest_auth_if_not_initialized function.
-                    None => return Err(Error::MissingAuthContext),
-                    Some(state) => {
-                        let response = state.respond(&context)?;
-                        builder = builder.header("Authorization", response.to_header_string());
+                if let Some(state) = digest_state_lock.as_mut() {
+                    let mut context = AuthContext::new_with_method(
+                        username.clone(),
+                        password.clone(),
+                        url.path().to_owned(),
+                        Option::<Vec<u8>>::None,
+                        HttpMethod::from(method.to_string()),
+                    );
+                    if let Some(body) = body {
+                        context.body = Some(Cow::Borrowed(body));
                     }
+                    let response = state.respond(&context)?;
+                    builder = builder.header("Authorization", response.to_header_string());
                 }
             }
         };
         Ok(builder)
     }
 
-    /// Get the setup status of the digest auth context.
-    ///
-    /// Self contained in a function to make the lock bounds limited and clear.
-    async fn is_digest_auth_initialized(&self) -> bool {
-        self.digest_auth.lock().await.deref().is_some()
-    }
-
-    /// Setup the digest auth context if it is not already setup.
-    async fn setup_digest_auth_if_not_initialized(
-        &self,
-        method: &Method,
-        url: &Url,
-    ) -> Result<(), Error> {
-        if !self.is_digest_auth_initialized().await {
-            self.probe_server_for_digest_auth(method, url).await?;
-        }
-        Ok(())
-    }
-
-    /// Make a request with the intention of getting a 401 error and updating the authorisation.
-    async fn probe_server_for_digest_auth(&self, method: &Method, url: &Url) -> Result<(), Error> {
-        let response = self
-            .agent
-            .request(method.clone(), url.as_str())
-            .send()
-            .await?;
-        let code = response.status().as_u16();
-        if code == 401 {
-            let headers = response.headers();
-            let www_auth = headers
-                .get("www-authenticate")
-                .ok_or(Error::Decode(DecodeError::NoAuthHeaderInResponse))?
-                .to_str()?;
-            self.update_auth_context(www_auth).await?;
-            Ok(())
-        } else {
-            Err(Error::Decode(DecodeError::StatusMismatched(
-                StatusMismatchedError {
-                    response_code: code,
-                    expected_code: 401,
-                },
-            )))
-        }
-    }
-
-    /// Update the authentication context which right now is just
-    /// for digest authentication.
+    /// Update the authentication context from a `WWW-Authenticate` value.
+    #[cfg(test)]
     async fn update_auth_context(&self, auth_header: &str) -> Result<(), Error> {
         let auth_context = digest_auth::parse(auth_header)?;
         let mut session_auth = self.digest_auth.lock().await;
@@ -99,8 +61,10 @@ impl Client {
 mod tests {
     use crate::{Auth, Client, ClientBuilder, Depth};
     use std::time::Duration;
-    use wiremock::matchers::{basic_auth, header_exists, method};
+    use wiremock::matchers::{basic_auth, header_exists, header_regex, method};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    const DIGEST_HEADER: &str = "Digest realm=\"example.com\", qop=\"auth\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"";
 
     fn setup_digest_client(host: String) -> Client {
         let reqwest_client = reqwest::ClientBuilder::new()
@@ -118,26 +82,22 @@ mod tests {
     #[tokio::test]
     async fn can_update_auth_context_with_valid_header() {
         let client = setup_digest_client("http://example.com".to_owned());
-        let auth_header = "Digest realm=\"example.com\", qop=\"auth\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"";
-        client.update_auth_context(auth_header).await.unwrap();
+        client.update_auth_context(DIGEST_HEADER).await.unwrap();
         let auth_context = client.digest_auth.lock().await;
         assert!(auth_context.is_some());
 
-        // not concerned with all fields as that is handled by the digest crate. Just make sure something matches.
         assert_eq!(auth_context.as_ref().unwrap().realm, "example.com");
     }
 
     #[tokio::test]
     async fn can_updated_existing_auth_context() {
         let client = setup_digest_client("http://example.com".to_owned());
-        let auth_header = "Digest realm=\"example.com\", qop=\"auth\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"";
-        client.update_auth_context(auth_header).await.unwrap();
+        client.update_auth_context(DIGEST_HEADER).await.unwrap();
         let auth_header_2 = "Digest realm=\"example.com\", qop=\"auth\", nonce=\"notthesame\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"";
         client.update_auth_context(auth_header_2).await.unwrap();
         let auth_context = client.digest_auth.lock().await;
         assert!(auth_context.is_some());
 
-        // not concerned with all fields as that is handled by the digest crate. Just make sure something matches.
         assert_eq!(auth_context.as_ref().unwrap().nonce, "notthesame");
     }
 
@@ -156,11 +116,10 @@ mod tests {
         let client = setup_digest_client("http://example.com".to_owned());
         let method = http::Method::GET;
         let url = url::Url::parse("http://example.com").unwrap();
-        // add digest manually so we don't make a request at this stage.
-        client.update_auth_context("Digest realm=\"example.com\", qop=\"auth\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"").await.unwrap();
+        client.update_auth_context(DIGEST_HEADER).await.unwrap();
         let builder = client.agent.request(method.clone(), url.as_str());
         let builder = client
-            .apply_authentication(builder, &method, &url)
+            .apply_authentication(builder, &method, &url, None)
             .await
             .unwrap();
         let request = builder.build().unwrap();
@@ -172,13 +131,12 @@ mod tests {
     #[tokio::test]
     async fn increments_nc_on_requests() {
         let client = setup_digest_client("http://example.com".to_owned());
-        // add digest manually so we don't make a request at this stage.
-        client.update_auth_context("Digest realm=\"example.com\", qop=\"auth\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"").await.unwrap();
+        client.update_auth_context(DIGEST_HEADER).await.unwrap();
         let method = http::Method::GET;
         let url = url::Url::parse("http://example.com").unwrap();
         let builder = client.agent.request(method.clone(), url.as_str());
         let builder = client
-            .apply_authentication(builder, &method, &url)
+            .apply_authentication(builder, &method, &url, None)
             .await
             .unwrap();
         let request = builder.build().unwrap();
@@ -188,7 +146,7 @@ mod tests {
 
         let builder = client.agent.request(method.clone(), url.as_str());
         let builder = client
-            .apply_authentication(builder, &method, &url)
+            .apply_authentication(builder, &method, &url, None)
             .await
             .unwrap();
         let request = builder.build().unwrap();
@@ -200,9 +158,7 @@ mod tests {
     #[tokio::test]
     async fn will_query_server_for_digest_auth_if_not_initialized() {
         let mock_server = MockServer::start().await;
-        let server_digest_header = "Digest realm=\"example.com\", qop=\"auth\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"";
 
-        // just always pass for now.
         Mock::given(method("GET"))
             .and(header_exists("Authorization"))
             .respond_with(wiremock::ResponseTemplate::new(200))
@@ -213,12 +169,11 @@ mod tests {
         Mock::given(method("GET"))
             .respond_with(
                 wiremock::ResponseTemplate::new(401)
-                    .append_header("WWW-Authenticate", server_digest_header),
+                    .append_header("WWW-Authenticate", DIGEST_HEADER),
             )
             .expect(1)
             .mount(&mock_server)
             .await;
-        println!("Running mock server at {}", mock_server.uri());
         let client = setup_digest_client(mock_server.uri());
         let result = client.get_raw("/").await;
         assert!(result.is_ok());
@@ -228,9 +183,7 @@ mod tests {
     #[tokio::test]
     async fn digest_initialisation_will_match_the_method_and_url() {
         let mock_server = MockServer::start().await;
-        let server_digest_header = "Digest realm=\"example.com\", qop=\"auth\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"";
 
-        // just always pass for now.
         Mock::given(method("PROPFIND"))
             .and(header_exists("Authorization"))
             .respond_with(wiremock::ResponseTemplate::new(200))
@@ -241,16 +194,96 @@ mod tests {
         Mock::given(method("PROPFIND"))
             .respond_with(
                 wiremock::ResponseTemplate::new(401)
-                    .append_header("WWW-Authenticate", server_digest_header),
+                    .append_header("WWW-Authenticate", DIGEST_HEADER),
             )
             .expect(1)
             .mount(&mock_server)
             .await;
-        println!("Running mock server at {}", mock_server.uri());
         let client = setup_digest_client(mock_server.uri());
         let result = client.list_raw("/", Depth::Number(1)).await;
         assert!(result.is_ok());
         mock_server.verify().await;
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!requests[0].body.is_empty());
+        assert_eq!(requests[0].body, requests[1].body);
+    }
+
+    #[tokio::test]
+    async fn digest_put_learns_the_challenge_with_head_then_streams_once() {
+        let mock_server = MockServer::start().await;
+
+        Mock::given(method("PUT"))
+            .and(header_exists("Authorization"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("HEAD"))
+            .respond_with(
+                ResponseTemplate::new(401).append_header("WWW-Authenticate", DIGEST_HEADER),
+            )
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = setup_digest_client(mock_server.uri());
+        client.put("/file.txt", "hello-body").await.unwrap();
+        mock_server.verify().await;
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "HEAD");
+        assert!(requests[0].headers.get("authorization").is_none());
+        assert!(requests[0].body.is_empty());
+        assert_eq!(requests[1].method, "PUT");
+        assert!(requests[1].headers.get("authorization").is_some());
+        assert_eq!(requests[1].body, b"hello-body");
+    }
+
+    #[tokio::test]
+    async fn digest_stream_keeps_a_stale_challenge_for_the_next_put() {
+        let mock_server = MockServer::start().await;
+        let stale = "Digest realm=\"example.com\", qop=\"auth\", nonce=\"newnonce\", stale=true, opaque=\"5ccc069c403ebaf9f0171e9517f40e41\"";
+
+        Mock::given(method("PUT"))
+            .and(header_regex("authorization", "newnonce"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        Mock::given(method("PUT"))
+            .respond_with(ResponseTemplate::new(401).append_header("WWW-Authenticate", stale))
+            .expect(1)
+            .mount(&mock_server)
+            .await;
+
+        let client = setup_digest_client(mock_server.uri());
+        client.update_auth_context(DIGEST_HEADER).await.unwrap();
+        assert!(client.put("/file.txt", "hello-body").await.is_err());
+        client.put("/file.txt", "hello-body").await.unwrap();
+        mock_server.verify().await;
+
+        let requests = mock_server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        let first = requests[0]
+            .headers
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        let second = requests[1]
+            .headers
+            .get("authorization")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(first.contains("dcd98b7102dd2f0e8b11d0f600bfb0c093"));
+        assert!(second.contains("newnonce"));
+        assert_eq!(requests[0].body, b"hello-body");
+        assert_eq!(requests[1].body, b"hello-body");
     }
 
     #[tokio::test]

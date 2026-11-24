@@ -73,6 +73,16 @@ pub enum ListEntity {
     Folder(ListFolder),
 }
 
+impl ListEntity {
+    /// Href returned by the server for this file or folder.
+    pub fn href(&self) -> &str {
+        match self {
+            ListEntity::File(file) => file.href.as_str(),
+            ListEntity::Folder(folder) => folder.href.as_str(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ListFile {
     pub href: String,
